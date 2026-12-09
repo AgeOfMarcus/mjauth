@@ -2,8 +2,9 @@ Flask
 Flask-SocketIO
 MJMS
 imj
-pymysql
-sqlalchemy
+firebase-admin
 gevent
 qrcode
 pyotp
+sqlalchemy
+pymysql

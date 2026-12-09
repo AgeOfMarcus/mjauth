@@ -1,27 +1,9 @@
-from sqlalchemy import create_engine, text
-from sqlalchemy.exc import OperationalError
-from sqlalchemy.pool import NullPool
-import os, sqlalchemy
-import pymysql
+import base64
+import json
+import os
 
-pymysql.install_as_MySQLdb()
-
-class ReplDBSQL:
-    def __init__(self, db_uri: str):
-        self.db_uri = db_uri
-        self.engine = create_engine(
-            db_uri,
-            poolclass=NullPool,
-            pool_pre_ping=True,
-        )
-
-    def run(self, query: str, vals: dict | None = None) -> list[dict]:
-        params = vals or {}
-        with self.engine.begin() as conn:
-            result = conn.execute(text(query), params)
-            if result.returns_rows:
-                return [dict(row._mapping) for row in result.fetchall()]
-            return []
+import firebase_admin
+from firebase_admin import credentials, firestore
 
 # main.py
 #from gevent import monkey
@@ -52,43 +34,50 @@ app.config['SECRET_KEY'] = os.getenv('SECRET_KEY')
 
 repldb = {}
 
-# db setup
-db = ReplDBSQL(os.getenv('DB_URI'))
-db.run('''
-CREATE TABLE IF NOT EXISTS users (
-    ID INTEGER PRIMARY KEY AUTO_INCREMENT,
-    USERNAME TEXT NOT NULL,
-    PASSHASH TEXT NOT NULL,
-    EMAIL TEXT,
-    EMAIL_VERIFIED BOOL,
-    EMAIL_TOKEN TEXT,
-    FULLNAME TEXT,
-    CREATED INTEGER NOT NULL
-)
-''')
-db.run('''
-CREATE TABLE IF NOT EXISTS tokens (
-    TOKEN VARCHAR(36) PRIMARY KEY NOT NULL,
-    USERID INTEGER NOT NULL,
-    CREATED INTEGER NOT NULL,
-    NAME TEXT
-)
-''')
-db.run('''
-CREATE TABLE IF NOT EXISTS avatars (
-    ID INTEGER PRIMARY KEY AUTO_INCREMENT,
-    USERNAME TEXT NOT NULL,
-    URL TEXT NOT NULL
-)
-''')
-db.run('''
-CREATE TABLE IF NOT EXISTS mfa (
-    ID INTEGER PRIMARY KEY AUTO_INCREMENT,
-    USERID INTEGER NOT NULL,
-    SECRET TEXT NOT NULL,
-    VERIFIED BOOL NOT NULL
-)
-''')
+
+def from_env(name):
+    enc = os.getenv(name)
+    if enc:
+        dec = base64.b64decode(enc).decode()
+        conf = json.loads(dec)
+        return credentials.Certificate(conf)
+
+
+firebase_credential = from_env("CREDS")
+try:
+    firebase_app = firebase_admin.get_app()
+except ValueError:
+    firebase_app = firebase_admin.initialize_app(firebase_credential)
+db = firestore.client(app=firebase_app)
+
+
+def find_documents(collection, **filters):
+    query = db.collection(collection)
+    for field, value in filters.items():
+        query = query.where(filter=firestore.FieldFilter(field, "==", value))
+    return list(query.stream())
+
+
+def find_one(collection, **filters):
+    documents = find_documents(collection, **filters)
+    return documents[0].to_dict() if documents else False
+
+
+def update_document(collection, document_id, values):
+    db.collection(collection).document(str(document_id)).set(values, merge=True)
+
+
+def user_document_id(username):
+    return f'user_{username}'
+
+
+def update_user(user_id, values):
+    update_document('users', user_document_id(user_id), values)
+
+
+def delete_documents(collection, **filters):
+    for document in find_documents(collection, **filters):
+        document.reference.delete()
 
 # replemail
 #replemail = ReplEmail('MarcusWeinberger', os.getenv('REPLEMAIL'))
@@ -99,7 +88,7 @@ mjms.base = 'https://mailsrv.marcusj.org/api' # shouldn't be needed but to ensur
 sha256 = lambda s: hashlib.sha256(s.encode()).hexdigest()
 uuid = lambda: str(uuid4())
 user_chars = list(string.ascii_letters + string.digits + '-_.')
-valid_user = lambda u: all([c in user_chars for c in u])
+valid_user = lambda u: bool(u) and all([c in user_chars for c in u])
 timestamp = lambda: datetime.utcnow().timestamp()
 to_date = lambda ts: datetime.utcfromtimestamp(ts)
 
@@ -112,17 +101,17 @@ flask_funcs = {
 # db functions
 class get_user:
     def by_user(username):
-        res = db.run('SELECT * FROM users WHERE USERNAME = :u', {'u': username})
-        return res[0] if not res == [] else False
+        document = db.collection('users').document(user_document_id(username)).get()
+        return document.to_dict() if document.exists else False
+
     def by_login(username, password):
-        res = db.run('SELECT * FROM users WHERE USERNAME = :u AND PASSHASH = :p', {
-            'u': username,
-            'p': sha256(password),
-        })
-        return res[0] if not res == [] else False
+        user = get_user.by_user(username)
+        return user if user and user['PASSHASH'] == sha256(password) else False
+
     def by_id(id):
-        res = db.run('SELECT * FROM users WHERE ID = :i', {'i': id})
-        return res[0] if not res == [] else False
+        document = db.collection('users').document(user_document_id(str(id))).get()
+        return document.to_dict() if document.exists else False
+
     def by_token(master):
         if (tkns := tokens.by_token(master)):
             userid = tkns['USERID']
@@ -131,15 +120,19 @@ class get_user:
 
 class tokens:
     def by_userid(uid):
-        return db.run('SELECT * FROM tokens WHERE USERID = :u', {'u': uid})
+        return [document.to_dict() for document in find_documents('tokens', USERID=uid)]
+
     def by_user(username):
-        uid = get_user.by_user(username)['ID']
-        return tokens.by_userid(uid)
+        user = get_user.by_user(username)
+        return tokens.by_userid(user['ID']) if user else []
+
     def by_token(token):
-        res = db.run('SELECT * FROM tokens WHERE TOKEN = :t', {'t': token})
-        return res[0] if not res == [] else False
+        document = db.collection('tokens').document(token).get()
+        return document.to_dict() if document.exists else False
+
     def get_master_token(userid):
-        return db.run('SELECT TOKEN FROM tokens WHERE USERID = :u AND NAME = :n', {'u': userid, 'n': 'master'})[0]['TOKEN']
+        master = find_one('tokens', USERID=userid, NAME='master')
+        return master['TOKEN']
 
 def user_login(username, password):
     user = get_user.by_login(username, password)
@@ -156,54 +149,52 @@ def check_username(username):
 def register_user(username, password, email=None, fullname=None):
     if not check_username(username):
         return False
-    db.run('INSERT INTO users (USERNAME, PASSHASH, EMAIL, FULLNAME, CREATED) VALUES (:u, :p, :e, :f, :c)', {
-        'u': username,
-        'p': sha256(password),
-        'e': email,
-        'f': fullname,
-        'c': timestamp()
-    })
+    user = {
+        'ID': username,
+        'USERNAME': username,
+        'PASSHASH': sha256(password),
+        'EMAIL': email,
+        'FULLNAME': fullname,
+        'CREATED': timestamp(),
+    }
+    db.collection('users').document(user_document_id(username)).create(user)
     user = get_user.by_user(username)
     if user['EMAIL']:
         r = mjms.verify_email(user['EMAIL'])
         tkn = r['token']
-        db.run('UPDATE users SET EMAIL_TOKEN = :e WHERE ID = :i', {'e': tkn, 'i': user['ID']})
+        update_user(user['ID'], {'EMAIL_TOKEN': tkn})
     token = register_token(user['ID'], name='master')
     user['TOKEN'] = token['TOKEN']
     return user
 
 def get_avatar(user):
-    if (res := db.run('SELECT URL FROM avatars WHERE USERNAME = :u', {'u': user})) == []:
-        return None
-    return res[0]
+    document = db.collection('avatars').document(user).get()
+    return {'URL': document.get('URL')} if document.exists else None
 
 def set_avatar(user, image_url):
-    if get_avatar(user):
-        db.run('UPDATE avatars SET URL = :url WHERE USERNAME = :user', {'url': image_url, 'user': user})
-    else:
-        db.run('INSERT INTO avatars (USERNAME, URL) VALUES (:user, :url)', {'user': user, 'url': image_url})
+    db.collection('avatars').document(user).set({'USERNAME': user, 'URL': image_url})
     return True
 
 def delete_user(userid):
-    db.run('DELETE FROM users WHERE ID = :i', {'i': userid})
-    db.run('DELETE FROM tokens WHERE USERID = :u', {'u': userid})
-    db.run('DELETE FROM mfa WHERE USERID = :u', {'u': userid})
+    db.collection('users').document(user_document_id(str(userid))).delete()
+    delete_documents('tokens', USERID=userid)
+    db.collection('mfa').document(str(userid)).delete()
 
 def register_token(userid, name=None):
-    if not (tkn := db.run('SELECT TOKEN FROM tokens WHERE USERID = :u AND NAME = :n', {'u': userid, 'n': name})) == []:
-        return tokens.by_token(tkn[0]['TOKEN']) 
+    if (existing := find_one('tokens', USERID=userid, NAME=name)):
+        return existing
     tkn = uuid()
-    db.run('INSERT INTO tokens (TOKEN, USERID, CREATED, NAME) VALUES (:t, :u, :c, :n)', {
-        't': tkn,
-        'u': userid,
-        'c': timestamp(),
-        'n': name
+    db.collection('tokens').document(tkn).create({
+        'TOKEN': tkn,
+        'USERID': userid,
+        'CREATED': timestamp(),
+        'NAME': name,
     })
     return tokens.by_token(tkn)
 
 def get_mfa(user):
-    res = db.run('SELECT * FROM mfa WHERE USERID = :u', {'u': user['ID']})
-    return res[0] if not res == [] else False
+    document = db.collection('mfa').document(str(user['ID'])).get()
+    return document.to_dict() if document.exists else False
 
 # api auth functions
 
@@ -242,11 +233,9 @@ def app_auth(domain='this site'):
 
 @app.route('/callback/verify/<token>')
 def callback_verify(token):
-    try:
-        db.run('UPDATE users SET EMAIL_VERIFIED = :e WHERE TOKEN = :t', {'e': True, 't': token})
-        return redirect('https://auth.marcusj.org/?msg=email_verified')
-    except:
-        return redirect('https://auth.marcusj.org/')
+    if (user := find_one('users', EMAIL_TOKEN=token)):
+        update_user(user['ID'], {'EMAIL_VERIFIED': True})
+    return redirect('https://auth.marcusj.org/?msg=email_verified')
 
 @app.route('/forgotpass/<token>')
 def app_forgotpass(token):
@@ -329,10 +318,7 @@ def api_change_pass():
             else:
                 return jsonify({'changed': False, 'mfa': True})
         newpass = sha256(request.form['password'])
-        db.run('UPDATE users SET PASSHASH = :p WHERE ID = :i', {
-            'p': newpass,
-            'i': user['ID']
-        })
+        update_user(user['ID'], {'PASSHASH': newpass})
         return jsonify({'changed': True})
     return jsonify({'changed': False})
 
@@ -342,17 +328,13 @@ def api_mfa_enable():
         if (mfa := get_mfa(user)):
             if mfa['VERIFIED']:
                 return jsonify({'ok': False, 'error': 'mfa has already been added for this account'})
-            # else, delete old mfa
-            db.run('DELETE FROM mfa WHERE USERID = :u AND SECRET = :s', {
-                'u': user['ID'],
-                's': mfa['SECRET']
-            })
+            db.collection('mfa').document(str(user['ID'])).delete()
         # create new mfa
         secret = pyotp.random_base32()
-        db.run('INSERT INTO mfa (USERID, SECRET, VERIFIED) VALUES (:u, :s, :v)', {
-            'u': user['ID'],
-            's': secret,
-            'v': False
+        db.collection('mfa').document(str(user['ID'])).set({
+            'USERID': user['ID'],
+            'SECRET': secret,
+            'VERIFIED': False,
         })
         return jsonify({'ok': True}) # next step is to verify
     else:
@@ -364,7 +346,7 @@ def api_mfa_verify():
         if (mfa := get_mfa(user)):
             totp = pyotp.TOTP(mfa['SECRET'])
             if totp.verify(request.form['code']):
-                db.run('UPDATE mfa SET VERIFIED = :v WHERE USERID = :u', {'v': True, 'u': user['ID']})
+                update_document('mfa', user['ID'], {'VERIFIED': True})
                 return jsonify({'ok': True})
             return jsonify({'ok': False, 'error': 'invalid code'})
         else:
@@ -375,13 +357,13 @@ def api_mfa_verify():
 @app.route('/api/forgotpass', methods=['POST'])
 def api_forgotpass():
     email = request.form['email']
-    user = db.run('SELECT ID, EMAIL_VERIFIED FROM users WHERE EMAIL = :e', {'e': email})
-    if user == []:
+    user = find_one('users', EMAIL=email)
+    if not user:
         return jsonify({'error': 'no_user'})
-    if not user[0]['EMAIL_VERIFIED']:
+    if not user['EMAIL_VERIFIED']:
         return jsonify({'error': 'email_not_verified'})
     token = str(uuid4())
-    repldb[token] = {'id': user[0]['ID'], 'time': time.time()}
+    repldb[token] = {'id': user['ID'], 'time': time.time()}
     mjms.send_mail([email], 'Reset Password', html=f'<h1><a href="https://auth.marcusj.org/forgotpass/{token}">Click here to reset your password</a></h1><br><p>This link is only valid for 2 hours.</p>')
     return jsonify({'sent': True})
 
@@ -394,10 +376,7 @@ def api_forgotpass_post():
         if time.time() - repldb[token]['time'] > (60 * 60 * 2):
             del repldb[token]
             return jsonify({'changed': False})
-        db.run('UPDATE users SET PASSHASH = :p WHERE ID = :i', {
-            'p': password,
-            'i': userid
-        })
+        update_user(userid, {'PASSHASH': password})
         del repldb[token]
         return jsonify({'changed': True})
     return jsonify({'changed': False})
@@ -410,11 +389,9 @@ def api_email_check():
             return jsonify({'verified': True})
         res = mjms.check_verified(user['EMAIL_TOKEN'])
         if res['verified']:
-            db.run('UPDATE users SET EMAIL_VERIFIED = :e WHERE ID = :i AND EMAIL_TOKEN = :t', {
-                'e': True, 
-                'i': user['ID'], 
-                't': user['EMAIL_TOKEN']
-            })
+            current_user = get_user.by_id(user['ID'])
+            if current_user and current_user.get('EMAIL_TOKEN') == user['EMAIL_TOKEN']:
+                update_user(user['ID'], {'EMAIL_VERIFIED': True})
         return jsonify(res)
 
 @app.route('/api/email/resend', methods=['POST'])
@@ -425,7 +402,7 @@ def api_resend_email_check():
             return jsonify({'verified': True})
         else:
             res = mjms.verify_email(user['EMAIL'])
-            db.run('UPDATE users SET EMAIL_TOKEN = :t WHERE ID = :i', {'t': res['token'], 'i': user['ID']})
+            update_user(user['ID'], {'EMAIL_TOKEN': res['token']})
         return jsonify({'ok': True})
     return jsonify({'ok': False})
 
@@ -499,11 +476,9 @@ def socket_email_check(json):
             return {'verified': True}
         res = mjms.check_verified(user['EMAIL_TOKEN'])
         if res['verified']:
-            db.run('UPDATE users SET EMAIL_VERIFIED = :e WHERE ID = :i AND EMAIL_TOKEN = :t', {
-                'e': True, 
-                'i': user['ID'], 
-                't': user['EMAIL_TOKEN']
-            })
+            current_user = get_user.by_id(user['ID'])
+            if current_user and current_user.get('EMAIL_TOKEN') == user['EMAIL_TOKEN']:
+                update_user(user['ID'], {'EMAIL_VERIFIED': True})
         return res
 
 @socketio.on('resend_email_check')
@@ -512,7 +487,7 @@ def socket_resend_email_check(json):
     if user:
         if not user['EMAIL_VERIFIED']:
             res = mjms.verify_email(user['EMAIL'])
-            db.run('UPDATE users SET EMAIL_TOKEN = :t WHERE ID = :i', {'t': res['token'], 'i': user['ID']})
+            update_user(user['ID'], {'EMAIL_TOKEN': res['token']})
         return {'ok': True}
     return {'ok': False}
 
@@ -521,10 +496,7 @@ def socket_change_pass(json):
     user = get_user.by_token(json['token'])
     if user:
         newpass = sha256(json['password'])
-        db.run('UPDATE users SET PASSHASH = :p WHERE ID = :i', {
-            'p': newpass,
-            'i': user['ID'],
-        })
+        update_user(user['ID'], {'PASSHASH': newpass})
         return {'changed': True}
     return {'changed': False}
 
@@ -537,10 +509,7 @@ def socket_forgotpass_post(json):
         if time.time() - repldb[token]['time'] > (60 * 60 * 2):
             del repldb[token]
             return {'changed': False}
-        db.run('UPDATE users SET PASSHASH = :p WHERE ID = :i', {
-            'p': password,
-            'i': userid,
-        })
+        update_user(userid, {'PASSHASH': password})
         del repldb[token]
         return {'changed': True}
     return {'changed': False}
@@ -548,13 +517,13 @@ def socket_forgotpass_post(json):
 @socketio.on('forgotpass')
 def socket_forgotpass(json):
     email = json['email']
-    user = db.run('SELECT ID, EMAIL_VERIFIED FROM users WHERE EMAIL = :e', {'e': email})
-    if user == []:
+    user = find_one('users', EMAIL=email)
+    if not user:
         return {'error': 'no_user'}
-    if not user[0]['EMAIL_VERIFIED']:
+    if not user['EMAIL_VERIFIED']:
         return {'error': 'email_not_verified'}
     token = str(uuid4())
-    repldb[token] = {'id': user[0]['ID'], 'time': time.time()}
+    repldb[token] = {'id': user['ID'], 'time': time.time()}
     mjms.send_mail([email], 'Reset Password', html=f'<h1><a href="https://auth.marcusj.org/forgotpass/{token}">Click here to reset your password</a></h1><br><p>This link is only valid for 2 hours.</p>')
     return {'sent': True}
 
