@@ -1,5 +1,4 @@
-from sqlalchemy import create_engine
-from sqlalchemy.text import text
+from sqlalchemy import create_engine, text
 import os, sqlalchemy
 import pymysql
 
