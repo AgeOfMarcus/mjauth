@@ -132,7 +132,9 @@ class tokens:
 
     def get_master_token(userid):
         master = find_one('tokens', USERID=userid, NAME='master')
-        return master['TOKEN']
+        if master:
+            return master['TOKEN']
+        return register_token(userid, name='master')['TOKEN']
 
 def user_login(username, password):
     user = get_user.by_login(username, password)
