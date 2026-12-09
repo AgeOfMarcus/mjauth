@@ -1,4 +1,6 @@
-from sqlalchemy import create_engine, text # yo i updated this
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.pool import NullPool
 import os, sqlalchemy
 import pymysql
 
@@ -9,9 +11,7 @@ class ReplDBSQL:
         self.db_uri = db_uri
         self.engine = create_engine(
             db_uri,
-            pool_size=3,
-            max_overflow=0,
-            pool_recycle=300,
+            poolclass=NullPool,
             pool_pre_ping=True,
         )
 
